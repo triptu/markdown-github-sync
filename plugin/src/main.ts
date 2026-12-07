@@ -1,5 +1,5 @@
 import { readLocalCandidate } from "./git-sync/local-candidate";
-import { Notice, Plugin, requestUrl } from "obsidian";
+import { Notice, Platform, Plugin, requestUrl } from "obsidian";
 import { GitHubRepository } from "./git-sync/github";
 import { SyncSession, type SyncOutcome } from "./git-sync/session";
 import { parseState } from "./git-sync/state";
@@ -276,6 +276,7 @@ export default class GitVaultSync extends Plugin {
     return new GitHubRepository({
       installation,
       configDir: this.app.vault.configDir,
+      windowsReservedPaths: Platform.isWin,
       owner: target?.owner ?? this.settings.owner,
       name: target?.repository ?? this.settings.repository,
       branch: target?.branch ?? this.settings.branch,
