@@ -137,8 +137,8 @@ class FakeGitHub implements GitHubTransport {
 const INSTALLATION = "0f8a6e3c-1b2d-4c5e-8f90-123456789abc";
 const LEDGER = `refs/vault-sync/devices/${INSTALLATION}`;
 const L = { anchor: null, operation: "publish-1" };
-function client(api: FakeGitHub, token: () => Promise<string> = async () => "SHOULD_NOT_ESCAPE", installation = INSTALLATION, configDir?: string): GitHubRepository {
-  return new GitHubRepository({ owner: "owner", name: "repo", branch: "main", transport: api, token, installation, now: () => 1_000_000, configDir });
+function client(api: FakeGitHub, token: () => Promise<string> = async () => "SHOULD_NOT_ESCAPE", installation = INSTALLATION, configDir?: string, windowsReservedPaths = true): GitHubRepository {
+  return new GitHubRepository({ owner: "owner", name: "repo", branch: "main", transport: api, token, installation, now: () => 1_000_000, configDir, windowsReservedPaths });
 }
 test("browser byte codec matches independent Git hashing including binary and empty blobs", async () => {
   for (const bytes of [Buffer.alloc(0), Buffer.from("\ufeffhello 日本語\r\n"), Buffer.from([0, 255, 128, 10])]) {
@@ -422,6 +422,15 @@ for (const path of ["../note", "/note", "a//b", "a/../b", "a\\b", "C:note", "a\0
     assert.equal(api.requests.filter(r => r.method === "POST").length, 0);
   });
 }
+test("non-Windows hosts accept names Windows cannot hold without weakening identity checks", async () => {
+  const api = new FakeGitHub(); const repo = client(api, undefined, INSTALLATION, undefined, false), parent = await repo.head();
+  const changes = { "会议：2026-12-07.md": file("# 纪要"), "问题？答案.md": file("x"), "a｜b.md": file("y"), "半角: 冒号.md": file("z"), "a?b.md": file("q") };
+  const candidate = await repo.prepare(parent, changes, "cjk", L);
+  for (const path of Object.keys(changes)) assert.ok(candidate.files[path], path);
+  for (const path of ["../note", "a/ｂ／c", "a/．", "a\\b", "a\0b", "a/.hidden/note"]) {
+    await assert.rejects(repo.prepare(parent, { [path]: file("bad") }, "bad", L), GitHubError);
+  }
+});
 test("rejects case, Unicode, prefix and file/directory collisions before uploads", async () => {
   const cases: Changes[] = [{ "Note.md": file("x") }, { "é.md": file("x"), "e\u0301.md": file("y") }, { "Foo/a": file("a"), "foo/b": file("b") }, { "dir": file("a"), "dir/file": file("b") }, { "STRASSE": file("a"), "straße": file("b") }];
   for (const changes of cases) {

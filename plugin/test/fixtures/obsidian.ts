@@ -6,3 +6,5 @@ export class FileView {
   constructor(public file: TFile | null) {}
 }
 export class App {}
+
+export const Platform = { isWin: false };

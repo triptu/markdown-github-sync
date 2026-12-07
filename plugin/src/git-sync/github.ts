@@ -43,6 +43,12 @@ export interface GitHubRepositoryOptions {
   now?: () => number;
   /** Vault configuration directory; defaults to `.obsidian`. */
   configDir?: string;
+  /**
+   * Enforce Windows filename rules (`: ? * " < > |`, trailing dots/spaces and
+   * DOS device names) on repository paths. Defaults to true so a missing value
+   * keeps the historical behaviour; callers set `Platform.isWin`.
+   */
+  windowsReservedPaths?: boolean;
   /** Device-local scope exclusion by file extension (see `ScopeRules.excludedExtensions`). */
   excludedExtensions?: readonly string[];
   /**
@@ -112,27 +118,38 @@ function size(value: unknown): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw new GitHubError("Invalid blob size");
   return value;
 }
-function pathParts(path: string): string[] {
+const WINDOWS_RESERVED = /[\\/:<>"|?*]/;
+const WINDOWS_DEVICE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+const TRAILING_DOT_OR_SPACE = /[. ]$/;
+
+/** Names Windows cannot hold. Other platforms can, so the rule is opt-in. */
+function windowsInvalid(segment: string): boolean {
+  return WINDOWS_RESERVED.test(segment) || WINDOWS_DEVICE.test(segment) || TRAILING_DOT_OR_SPACE.test(segment);
+}
+
+function pathParts(path: string, windowsReservedPaths: boolean): string[] {
   const parts = path.split("/");
-  if (path.length > 4096 || parts.some(p => !p || p === "." || p === ".." || hasControlCharacter(p) || /[\\:<>"|?*]/.test(p) || /[. ]$/.test(p) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p) || /[\ud800-\udfff]/u.test(p))) {
+  if (path.length > 4096 || parts.some(p => !p || p === "." || p === ".." || hasControlCharacter(p) || p.includes("\\") || (windowsReservedPaths && windowsInvalid(p)) || /[\ud800-\udfff]/u.test(p))) {
     throw new GitHubError("Unsafe repository path");
   }
   for (const part of parts) {
     const normalized = part.normalize("NFKC");
-    if (/[\\/:<>"|?*]/.test(normalized) || normalized === "." || normalized === ".." || /[. ]$/.test(normalized) || (normalized.startsWith(".") && !part.startsWith("."))) throw new GitHubError("Unsafe normalized repository path");
+    // Separator, dot and hidden-alias checks always apply: NFKC can turn a
+    // full-width `／` into `/` or `．` into `.`, which would change path identity.
+    if (/[\\/]/.test(normalized) || normalized === "." || normalized === ".." || (normalized.startsWith(".") && !part.startsWith(".")) || (windowsReservedPaths && windowsInvalid(normalized))) throw new GitHubError("Unsafe normalized repository path");
   }
   return parts;
 }
-function validatePaths(namespace: Iterable<string>, included: Iterable<string>): void {
+function validatePaths(namespace: Iterable<string>, included: Iterable<string>, windowsReservedPaths: boolean): void {
   const spellings = new Map<string, string>();
   const collisions = new Set<string>();
   const relevant = new Set<string>();
   for (const path of included) {
-    const parts = pathParts(path);
+    const parts = pathParts(path, windowsReservedPaths);
     for (let i = 1; i <= parts.length; i++) relevant.add(parts.slice(0, i).join("/"));
   }
   for (const path of namespace) {
-    const parts = pathParts(path);
+    const parts = pathParts(path, windowsReservedPaths);
     for (let i = 1; i <= parts.length; i++) {
       const prefix = parts.slice(0, i).join("/");
       const key = canonicalFilesystemPath(prefix);
@@ -440,7 +457,7 @@ export class GitHubRepository implements Repository {
   async history(input: { path?: string; at?: string; page?: number }): Promise<FileHistoryPage> {
     if (input.path !== undefined) {
       if (!input.path) throw new GitHubError("Choose a vault file for history");
-      pathParts(input.path);
+      pathParts(input.path, this.options.windowsReservedPaths ?? true);
     }
     const page = input.page ?? 1;
     if (!Number.isSafeInteger(page) || page < 1 || page > 10000 || (page > 1 && !input.at))
@@ -497,7 +514,7 @@ export class GitHubRepository implements Repository {
     const seen = new Set<string>();
     const items: TreeItem[] = raw.map(value => {
       const item = record(value), path = string(item.path), mode = string(item.mode), sha = oid(item.sha);
-      pathParts(path);
+      pathParts(path, this.options.windowsReservedPaths ?? true);
       if (seen.has(path)) throw new GitHubError("Duplicate Git tree path");
       seen.add(path);
       if (item.type !== "blob" && item.type !== "tree" && item.type !== "commit") throw new GitHubError("Invalid tree object type");
@@ -569,7 +586,7 @@ export class GitHubRepository implements Repository {
   private async snapshot(value: Commit, items: TreeItem[], verified?: ReadonlyMap<string, string>): Promise<CommitSnapshot> {
     const scope = await this.scopeForItems(value.treeOid, items);
     const included = items.filter(i => i.type !== "tree" && scope.includes(i.path));
-    validatePaths(items.map(i => i.path), included.map(i => i.path));
+    validatePaths(items.map(i => i.path), included.map(i => i.path), this.options.windowsReservedPaths ?? true);
     let total = 0;
     for (const item of included) {
       if (item.type !== "blob" || item.mode !== "100644" && item.mode !== "100755") throw new GitHubError("Symlink or submodule unsupported in content scope");
@@ -769,7 +786,7 @@ export class GitHubRepository implements Repository {
     const checked = new Map<string, Entry | null>();
     const files: Snapshot = Object.assign(Object.create(null) as Snapshot, actual.files);
     for (const [path, next] of Object.entries(changes)) {
-      pathParts(path);
+      pathParts(path, this.options.windowsReservedPaths ?? true);
       if (!parentScope.includes(path)) throw new GitHubError("Change outside parent commit scope");
       if (next === null) { delete files[path]; checked.set(path, null); }
       else { const verified = await entry(next); files[path] = verified; checked.set(path, verified); }
@@ -795,7 +812,7 @@ export class GitHubRepository implements Repository {
     }
     const preservedEmptyTrees = items.filter(item => item.type === "tree" && !occupiedParentDirs.has(item.path)).map(item => item.path);
     const newlyIncluded = finalPaths.filter(path => candidateScope.includes(path));
-    validatePaths([...preservedEmptyTrees, ...finalPaths], [...Object.keys(files), ...newlyIncluded]);
+    validatePaths([...preservedEmptyTrees, ...finalPaths], [...Object.keys(files), ...newlyIncluded], this.options.windowsReservedPaths ?? true);
     for (const path of finalPaths) for (let slash = path.indexOf("/"); slash >= 0; slash = path.indexOf("/", slash + 1)) {
       if (expected.has(path.slice(0, slash))) throw new GitHubError("File/directory path collision");
     }

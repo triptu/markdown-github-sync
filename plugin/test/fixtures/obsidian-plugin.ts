@@ -1,4 +1,4 @@
-export { TFile, App, FileView } from "./obsidian";
+export { TFile, App, FileView, Platform } from "./obsidian";
 export class Plugin {
   app: { savedSettings?: unknown } = {};
   async saveData(value: unknown): Promise<void> { this.app.savedSettings = structuredClone(value); }
